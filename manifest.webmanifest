@@ -1,7 +1,7 @@
 {
-  "name": "Bradbury Challenge",
-  "short_name": "Bradbury",
-  "description": "A poem, an essay and a short story every day.",
+  "name": "Commonplace",
+  "short_name": "Commonplace",
+  "description": "One thing to read every day: papers, poems, essays and short stories.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

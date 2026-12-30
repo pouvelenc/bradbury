@@ -1,6 +1,6 @@
 // Pure helpers (no DOM, no network) so they can be tested in Node.
 
-export const TYPE_ORDER = ['poem', 'essay', 'story'];
+export const TYPE_ORDER = ['paper', 'poem', 'essay', 'story'];
 
 // ---------- CSV (RFC 4180) ----------
 
@@ -107,7 +107,7 @@ export function initialDate(today, dates) {
 }
 
 // Previous/next stops for navigation: every scheduled day, plus today once
-// the challenge has started (so "today" is reachable even if unscheduled).
+// the list has started (so "today" is reachable even if unscheduled).
 export function neighbours(current, dates, today) {
   const stops = new Set(dates);
   if (!dates.length || today >= dates[0]) stops.add(today);
@@ -135,27 +135,38 @@ export function parseProgress(text) {
       read: o.read === '1' || o.read === 'true',
       rating: rating >= 1 && rating <= 5 ? rating : 0,
       updated: o.updated || '',
+      // A blank note means "none in the file" (undefined), not "deleted" (''),
+      // so merging never erases a note that is kept only on the device.
+      ...(o.note ? { note: o.note } : {}),
     });
   }
   return map;
 }
 
-export function serializeProgress(map) {
-  const entries = [...map.values()].sort((a, b) =>
-    a.date.localeCompare(b.date) || compareSlots(a.slot, b.slot));
+// Notes are left out unless `notes` is set. The note column is only written
+// when there is a note to put in it. Entries without `updated` hold nothing
+// but a device-only note, so they are skipped too.
+export function serializeProgress(map, { notes = false } = {}) {
+  const entries = [...map.values()]
+    .filter(e => e.updated || (notes && e.note))
+    .sort((a, b) => a.date.localeCompare(b.date) || compareSlots(a.slot, b.slot));
+  const withNotes = notes && entries.some(e => e.note);
   return toCSV([
-    ['date', 'type', 'read', 'rating', 'updated'],
-    ...entries.map(e => [e.date, e.slot, e.read ? 1 : 0, e.rating || '', e.updated]),
+    ['date', 'type', 'read', 'rating', 'updated', ...(withNotes ? ['note'] : [])],
+    ...entries.map(e => [e.date, e.slot, e.read ? 1 : 0, e.rating || '', e.updated,
+      ...(withNotes ? [e.note || ''] : [])]),
   ]);
 }
 
 // Union of two progress maps; for keys in both, the newer `updated` wins
-// (ties go to `b`).
+// (ties go to `b`). If the winner has no note field, it takes the other's note.
 export function mergeProgress(a, b) {
   const out = new Map(a);
   for (const [k, e] of b) {
     const cur = out.get(k);
-    if (!cur || (e.updated || '') >= (cur.updated || '')) out.set(k, e);
+    if (!cur) { out.set(k, e); continue; }
+    const [win, lose] = (e.updated || '') >= (cur.updated || '') ? [e, cur] : [cur, e];
+    out.set(k, win.note === undefined && lose.note !== undefined ? { ...win, note: lose.note } : win);
   }
   return out;
 }

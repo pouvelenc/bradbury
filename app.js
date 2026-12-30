@@ -11,11 +11,14 @@ const CONFIG = {
   progressPath: 'data/progress.csv',
 };
 const API = `https://api.github.com/repos/${CONFIG.owner}/${CONFIG.repo}/contents/${CONFIG.progressPath}`;
-const LS = { progress: 'bradbury.progress', pending: 'bradbury.pending', token: 'bradbury.token' };
+// The site was called Bradbury at first. The keys keep that name so that phones keep their data.
+const LS = {
+  progress: 'bradbury.progress', pending: 'bradbury.pending', token: 'bradbury.token', shareNotes: 'bradbury.shareNotes',
+};
 // Card labels follow the language of the piece (the `lang` column).
 const STRINGS = {
-  en: { poem: 'Poem', essay: 'Essay', story: 'Short story', bonus: 'bonus', by: 'By', open: 'Read online ↗' },
-  sv: { poem: 'Dikt', essay: 'Essä', story: 'Novell', bonus: 'extra', by: 'Av', open: 'Läs online ↗' },
+  en: { paper: 'Paper', poem: 'Poem', essay: 'Essay', story: 'Short story', bonus: 'bonus', by: 'By', open: 'Read online ↗', notes: 'Notes' },
+  sv: { paper: 'Artikel', poem: 'Dikt', essay: 'Essä', story: 'Novell', bonus: 'extra', by: 'Av', open: 'Läs online ↗', notes: 'Anteckningar' },
 };
 const strings = lang => STRINGS[lang] || STRINGS.en;
 
@@ -38,6 +41,7 @@ const state = {
   today: isoDate(new Date()),
   current: null,
   token: store.get(LS.token, ''),
+  shareNotes: store.get(LS.shareNotes, false), // the repo is public, so notes stay local by default
   sync: { busy: false, status: '', error: '', last: null, retryDelay: 0 },
   timer: null,
   lastPull: 0,
@@ -88,9 +92,35 @@ function setEntry(date, slot, changes) {
   state.progress.set(k, next);
   state.pending.add(k);
   saveLocal();
-  render();
+  render({ force: true });
   if (state.token) { setStatus('pending'); scheduleSync(1500); }
   else setStatus('local');
+}
+
+// Saves on every keystroke without re-rendering, so typing is never interrupted.
+function setNote(date, slot, note) {
+  const k = progressKey(date, slot);
+  const next = { ...entry(date, slot), note };
+  state.progress.set(k, next);
+  if (state.shareNotes) { next.updated = new Date().toISOString(); state.pending.add(k); }
+  saveLocal();
+  if (state.shareNotes && state.token) { setStatus('pending'); scheduleSync(8000); }
+  else setStatus('note');
+}
+
+// Turning sharing on or off rewrites every entry that has a note, so that the
+// notes are added to (or removed from) the file in the repo.
+function setShareNotes(on) {
+  state.shareNotes = on;
+  store.set(LS.shareNotes, on);
+  for (const [k, e] of state.progress) {
+    if (!e.note) continue;
+    state.progress.set(k, { ...e, updated: new Date().toISOString() });
+    state.pending.add(k);
+  }
+  saveLocal();
+  if (state.token && state.pending.size) { setStatus('pending'); scheduleSync(1500); }
+  renderSettingsDetail();
 }
 
 // ---------- GitHub sync ----------
@@ -124,7 +154,7 @@ function applyRemote(remote) {
   const merged = mergeProgress(state.progress, remote);
   for (const k of [...state.pending]) {
     const r = remote.get(k);
-    if (r && merged.get(k) === r) state.pending.delete(k);
+    if (r && merged.get(k).updated === r.updated) state.pending.delete(k);
   }
   state.progress = merged;
   saveLocal();
@@ -167,7 +197,7 @@ async function push() {
       const merged = mergeProgress(remote.map, state.progress);
       const body = {
         message: commitMessage([...sent.keys()]),
-        content: b64encode(serializeProgress(merged)),
+        content: b64encode(serializeProgress(merged, { notes: state.shareNotes })),
         branch: CONFIG.branch,
       };
       if (remote.sha) body.sha = remote.sha;
@@ -233,6 +263,7 @@ function scheduleSync(delay) {
 
 const STATUS_TEXT = {
   local: 'Saved on this device',
+  note: 'Note saved on this device',
   pending: 'Saving…',
   syncing: 'Syncing…',
   synced: 'Saved to GitHub ✓',
@@ -275,7 +306,9 @@ function label(slot, lang) {
   return n > 1 ? `${base} · ${t.bonus}` : base;
 }
 
-function render() {
+// Background renders (after a sync) leave the pieces alone while a note is
+// being written; `force` is for changes made by tapping.
+function render({ force = false } = {}) {
   const d = state.current;
   if (!d) return;
   const first = state.dates[0];
@@ -283,18 +316,19 @@ function render() {
   $('#date').textContent = fmtDateline.format(parseISO(d));
   const dayNo = first && d >= first ? `No. ${daysBetween(first, d) + 1} · ` : '';
   $('#subtitle').textContent = dayNo + relative(d);
-  document.title = `${fmtDay.format(parseISO(d))} · Bradbury`;
+  document.title = `${fmtDay.format(parseISO(d))} · Commonplace`;
 
   const banner = $('#banner');
   if (state.loadError) {
     banner.textContent = state.loadError;
     banner.hidden = false;
   } else if (first && state.today < first) {
-    banner.textContent = `The challenge starts on ${fmtDay.format(parseISO(first))}. Here’s a preview.`;
+    banner.textContent = `The reading list starts on ${fmtDay.format(parseISO(first))}. Here’s a preview.`;
     banner.hidden = false;
   } else banner.hidden = true;
 
-  renderPieces(d);
+  const typing = document.activeElement?.matches('.jot') && document.activeElement.dataset.date === d;
+  if (force || !typing) renderPieces(d);
   renderMonth(d);
 
   const { prev, next } = neighbours(d, state.dates, state.today);
@@ -345,7 +379,15 @@ function pieceCard(d, p) {
         'aria-pressed': String(e.read),
         onclick: () => setEntry(d, p.slot, { read: !e.read }),
       }, el('span', { class: 'check', 'aria-hidden': 'true' }), 'Read'),
-      stars));
+      stars),
+    el('textarea', {
+      class: 'jot',
+      rows: 1,
+      placeholder: t.notes,
+      'aria-label': `${t.notes}: ${p.title}`,
+      'data-date': d,
+      oninput: ev => setNote(d, p.slot, ev.target.value),
+    }, e.note || ''));
 }
 
 function renderMonth(d) {
@@ -418,7 +460,7 @@ function bindSwipe() {
   let x0 = null, y0 = 0;
   const main = document.querySelector('main');
   main.addEventListener('touchstart', e => {
-    if (e.touches.length !== 1 || e.target.closest('.grid')) { x0 = null; return; }
+    if (e.touches.length !== 1 || e.target.closest('.grid, textarea')) { x0 = null; return; }
     x0 = e.touches[0].clientX; y0 = e.touches[0].clientY;
   }, { passive: true });
   main.addEventListener('touchend', e => {
@@ -449,6 +491,7 @@ function renderSettingsDetail() {
 function openSettings() {
   $('#token').value = state.token;
   $('#token-state').textContent = state.token ? 'A token is saved on this device.' : 'No token saved: progress stays on this device.';
+  $('#share-notes').checked = state.shareNotes;
   renderSettingsDetail();
   $('#settings').showModal();
 }
@@ -483,8 +526,8 @@ function clearToken() {
 }
 
 function exportCSV() {
-  const blob = new Blob([serializeProgress(state.progress)], { type: 'text/csv' });
-  const a = el('a', { href: URL.createObjectURL(blob), download: `bradbury-progress-${state.today}.csv` });
+  const blob = new Blob([serializeProgress(state.progress, { notes: true })], { type: 'text/csv' });
+  const a = el('a', { href: URL.createObjectURL(blob), download: `reading-progress-${state.today}.csv` });
   document.body.append(a);
   a.click();
   a.remove();
@@ -522,6 +565,7 @@ async function init() {
   $('#save-token').addEventListener('click', saveToken);
   $('#token').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); saveToken(); } });
   $('#clear-token').addEventListener('click', clearToken);
+  $('#share-notes').addEventListener('change', e => setShareNotes(e.target.checked));
   $('#sync-now').addEventListener('click', () => pull().then(push));
   $('#export').addEventListener('click', exportCSV);
   $('#repo-link').href = `https://github.com/${CONFIG.owner}/${CONFIG.repo}/blob/${CONFIG.branch}/${CONFIG.progressPath}`;
@@ -531,7 +575,7 @@ async function init() {
   window.addEventListener('offline', () => state.pending.size && setStatus('offline'));
   document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && onWake());
   document.addEventListener('keydown', e => {
-    if (e.target.closest('input, dialog')) return;
+    if (e.target.closest('input, textarea, dialog')) return;
     if (e.key === 'ArrowLeft') step(-1);
     if (e.key === 'ArrowRight') step(1);
   });
